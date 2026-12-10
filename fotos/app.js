@@ -8,8 +8,8 @@ const state = {
   step: 1,
   productos: [],           // catálogo desde /api/productos?categoria=fotos — un producto por tamaño
   cliente: JSON.parse(localStorage.getItem(LS_CLIENTE) || 'null'),
-  // Todas las fotos de este pedido suben bajo la misma carpeta de staging en R2
-  // (staging/{sesionSubida}/...) — se confirman o se limpian juntos.
+  // Todas las fotos de este pedido suben bajo la misma carpeta en R2 (subidas/{sesionSubida}/...).
+  // Es la ubicación definitiva: el pedido guarda esas keys tal cual (no se mueven al confirmar).
   sesionSubida: (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2)),
   activePhotoId: null, // id de la foto mostrada actualmente en el editor full-size del Paso 1
   checkoutConfirmado: false, // true una vez que /api/trabajos + /api/checkout responden OK — oculta "Atrás" para siempre en esta sesión
@@ -1123,6 +1123,9 @@ function armarPayloadTrabajo(resultadoEntrega, medioPago) {
     turno_entrega_id: resultadoEntrega.turno.turno_entrega_id,
     fecha_entrega: resultadoEntrega.fecha,
     direccion_entrega: resultadoEntrega.direccion,
+    // Carpeta de subida de este pedido (subidas/{sesionSubida}/...): el servidor la usa para validar
+    // que los archivos son de esta carga y para no duplicar el pedido si se reintenta el envío.
+    sesion_subida: state.sesionSubida,
     archivos: [...files.values()].map(entry => ({
       nombre: entry.file.name,
       copias: entry.settings.copias,

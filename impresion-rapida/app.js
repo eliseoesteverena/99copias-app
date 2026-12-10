@@ -8,8 +8,8 @@ const state = {
   step: 1,
   productos: [],
   cliente: JSON.parse(localStorage.getItem(LS_CLIENTE) || 'null'),
-  // Todos los archivos de este pedido suben bajo la misma carpeta de staging en R2
-  // (staging/{sesionSubida}/...) — se confirman o se limpian juntos.
+  // Todos los archivos de este pedido suben bajo la misma carpeta en R2 (subidas/{sesionSubida}/...).
+  // Es la ubicación definitiva: el pedido guarda esas keys tal cual (no se mueven al confirmar).
   sesionSubida: (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2)),
   miPerfil: null,           // { perfil, ultima_entrega } — de /api/mi-perfil (Caso C)
   datosEditadosAMano: false, // una vez que el cliente toca "Editar", no lo volvemos a colapsar solo
@@ -45,6 +45,31 @@ const entrega = createEntregaStep({
   },
   onValidChange: () => updateNavState(),
 });
+
+/* =========================================================
+   LÍMITE DE CONCURRENCIA (subidas y lectura de PDFs)
+   Antes cada archivo disparaba su subida y su lectura de PDF en el mismo instante: con 50-150
+   archivos eran 50-150 requests simultáneos saturando la conexión (y 50-150 PDFs completos
+   cargados en memoria a la vez en el celular). Ahora se procesan de a pocos.
+   ========================================================= */
+const MAX_SUBIDAS_SIMULTANEAS = 4;
+const MAX_LECTURAS_PDF_SIMULTANEAS = 2;
+const REINTENTOS_SUBIDA_RED = 2; // reintentos automáticos solo ante cortes de red (no ante errores del servidor)
+
+function crearLimitador(max) {
+  let activos = 0;
+  const cola = [];
+  const siguiente = () => {
+    while (activos < max && cola.length) {
+      const { fn, resolve, reject } = cola.shift();
+      activos++;
+      Promise.resolve().then(fn).then(resolve, reject).finally(() => { activos--; siguiente(); });
+    }
+  };
+  return (fn) => new Promise((resolve, reject) => { cola.push({ fn, resolve, reject }); siguiente(); });
+}
+const limitarSubidas = crearLimitador(MAX_SUBIDAS_SIMULTANEAS);
+const limitarLecturaPdf = crearLimitador(MAX_LECTURAS_PDF_SIMULTANEAS);
 
 /* =========================================================
    UTILIDADES DE CÁLCULO (espejo del cálculo server-side)
@@ -237,26 +262,44 @@ function addFiles(fileListObj) {
     renderFileList();
     newIds.forEach(id => {
       const entry = files.get(id);
-      if (!entry.isImage) readPdfMeta(id);
+      if (!entry.isImage) limitarLecturaPdf(() => readPdfMeta(id));
       subirArchivo(id);
     });
   }
   updateNavState();
 }
 
-async function subirArchivo(id) {
+// Marca el archivo como "subiendo" de inmediato (así stepValido(1) ya lo bloquea) y lo pone en cola:
+// se suben como máximo MAX_SUBIDAS_SIMULTANEAS a la vez.
+function subirArchivo(id) {
   const entry = files.get(id);
-  if (!entry) return;
+  if (!entry) return Promise.resolve();
   entry.subiendo = true;
   entry.errorSubida = null;
   actualizarEstadoSubida(id);
+  return limitarSubidas(() => subirArchivoDirecto(id));
+}
+
+async function subirArchivoDirecto(id) {
+  const entry = files.get(id);
+  if (!entry) return; // se borró mientras esperaba en la cola
   try {
     const qs = new URLSearchParams({ nombre: entry.file.name, sesion: state.sesionSubida });
-    const res = await fetch('/api/archivos?' + qs.toString(), {
-      method: 'POST',
-      headers: { 'Content-Type': entry.file.type || 'application/octet-stream' },
-      body: entry.file,
-    });
+    let res;
+    for (let intento = 0; ; intento++) {
+      try {
+        res = await fetch('/api/archivos?' + qs.toString(), {
+          method: 'POST',
+          headers: { 'Content-Type': entry.file.type || 'application/octet-stream' },
+          body: entry.file,
+        });
+        break;
+      } catch (errRed) {
+        // fetch solo rechaza ante un corte de red (no ante un 4xx/5xx): reintento con espera creciente.
+        if (intento >= REINTENTOS_SUBIDA_RED || !files.has(id)) throw errRed;
+        await new Promise(r => setTimeout(r, 1500 * (intento + 1)));
+      }
+    }
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       throw new Error(data.error || 'Error al subir el archivo.');
@@ -744,6 +787,9 @@ function armarPayloadTrabajo(resultadoEntrega, medioPago) {
     turno_entrega_id: resultadoEntrega.turno.turno_entrega_id,
     fecha_entrega: resultadoEntrega.fecha,
     direccion_entrega: resultadoEntrega.direccion,
+    // Carpeta de subida de este pedido (subidas/{sesionSubida}/...): el servidor la usa para validar
+    // que los archivos son de esta carga y para no duplicar el pedido si se reintenta el envío.
+    sesion_subida: state.sesionSubida,
     archivos: [...files.values()].map(entry => ({
       nombre: entry.file.name,
       paginas: entry.isImage ? 1 : (entry.numPages || 1),

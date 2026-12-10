@@ -19,7 +19,8 @@
 //   D1: el trabajo y todo lo que lo referencia (pagos, notificaciones_enviadas,
 //       mensajes_trabajo, y cualquier otra tabla con FK a trabajos — se detectan
 //       solas), en UNA sola transacción (db.batch): o se borra todo o nada.
-//   R2: trabajos/{id}/*, y el comprobante de transferencia si existe.
+//   R2: trabajos/{id}/* (pedidos anteriores a las subidas directas), subidas/{sesion_subida}/*
+//       (pedidos nuevos: carpeta entera, incluidas fotos reemplazadas) y el comprobante si existe.
 //   Mercado Pago: si había un checkout sin pagar, se intenta vencerlo (mejor
 //       esfuerzo) para que un link o QR viejo no pueda cobrar un pedido inexistente.
 //
@@ -71,8 +72,8 @@ async function descubrirTablasHijas(db) {
   return [...mapa.values()];
 }
 
-async function listarArchivosR2(bucket, trabajoId) {
-  const prefijo = `trabajos/${trabajoId}/`; // la barra final evita confundir 2 con 26
+async function listarArchivosR2(bucket, prefijo) {
+  // El prefijo termina en "/": evita confundir trabajos/2/ con trabajos/26/ (o una sesión con otra).
   const claves = [];
   let cursor;
   do {
@@ -132,7 +133,7 @@ export async function onRequestPost({ request, env }) {
     }
     const db = env.DB;
 
-    const trabajo = await db.prepare('SELECT id, pagado, configuracion FROM trabajos WHERE id = ?').bind(trabajoId).first();
+    const trabajo = await db.prepare('SELECT id, pagado, configuracion, sesion_subida FROM trabajos WHERE id = ?').bind(trabajoId).first();
     if (!trabajo) return Response.json({ error: 'El pedido no existe (¿ya fue eliminado?).' }, { status: 404 });
 
     if (trabajo.pagado && body.confirmar_pagado !== true) {
@@ -143,11 +144,22 @@ export async function onRequestPost({ request, env }) {
     }
 
     // ---- 1) Juntar TODO lo que hay que limpiar, antes de borrar nada ----
-    const claves = new Set(await listarArchivosR2(env.BUCKET, trabajoId));
+    const claves = new Set(await listarArchivosR2(env.BUCKET, `trabajos/${trabajoId}/`));
+
+    // Pedidos con subidas directas: sus archivos viven en subidas/{sesion_subida}/. Se borra la
+    // carpeta ENTERA de esa sesión (solo la propia del pedido: sesion_subida es UNIQUE), lo que
+    // además limpia las fotos que el cliente reemplazó o quitó antes de pagar.
+    const sesion = trabajo.sesion_subida;
+    const prefijoSesion = typeof sesion === 'string' && /^[a-zA-Z0-9-]{8,80}$/.test(sesion) ? `subidas/${sesion}/` : null;
+    if (prefijoSesion) {
+      for (const k of await listarArchivosR2(env.BUCKET, prefijoSesion)) claves.add(k);
+    }
     try {
       const cfg = JSON.parse(trabajo.configuracion || '{}');
       for (const a of cfg.archivos || []) {
-        if (a && typeof a.r2_key === 'string' && a.r2_key.startsWith(`trabajos/${trabajoId}/`)) claves.add(a.r2_key);
+        if (!a || typeof a.r2_key !== 'string') continue;
+        const propia = a.r2_key.startsWith(`trabajos/${trabajoId}/`) || (prefijoSesion && a.r2_key.startsWith(prefijoSesion));
+        if (propia) claves.add(a.r2_key);
       }
     } catch { /* configuracion ilegible: el listado por prefijo ya cubre los archivos */ }
 

@@ -6,6 +6,90 @@ import { createAuth } from './lib/auth.js';
 import { notificarEventoTrabajo } from './lib/notificaciones.js';
 
 const REGEX_EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const REGEX_SESION = /^[a-zA-Z0-9-]{8,80}$/;
+
+// Lista TODAS las keys bajo un prefijo con 1 operación por cada 1000 objetos (en vez de un
+// `get` por archivo: con 94 PDFs eran 94 operaciones solo para verificar que existían).
+async function listarObjetos(bucket, prefijo) {
+  const existentes = new Map(); // key -> size
+  let cursor;
+  do {
+    const res = await bucket.list({ prefix: prefijo, cursor, limit: 1000 });
+    for (const o of res.objects) existentes.set(o.key, o.size);
+    cursor = res.truncated ? res.cursor : undefined;
+  } while (cursor);
+  return existentes;
+}
+
+// Firma de un archivo del pedido: sirve para decidir si un reintento es "el mismo pedido".
+const firmaArchivo = (a) => [a && a.r2_key, a && a.copias, a && a.primario, a && a.acabado,
+  a && a.paginas, a && a.rango, a && a.faz, a && a.paginas_por_carilla].join('|');
+
+function parsearConfiguracion(texto) {
+  try { return JSON.parse(texto) || {}; } catch { return {}; }
+}
+
+// ¿El pedido previo (misma sesion_subida) es el mismo que se está intentando crear ahora?
+function esMismoPedido(previo, { archivos, zona_id, turno_entrega_id, fecha_entrega, direccion_entrega }) {
+  const cfg = parsearConfiguracion(previo.configuracion);
+  const a = (cfg.archivos || []).map(firmaArchivo).sort();
+  const b = archivos.map(firmaArchivo).sort();
+  return a.length === b.length && a.every((x, i) => x === b[i])
+    && Number(previo.zona_id) === Number(zona_id)
+    && Number(previo.turno_entrega_id) === Number(turno_entrega_id)
+    && String(previo.fecha_entrega) === String(fecha_entrega)
+    && String(previo.direccion_entrega) === String(direccion_entrega);
+}
+
+// Misma forma de respuesta que la creación normal, reconstruida desde lo guardado.
+function respuestaDePedidoExistente(previo) {
+  const cfg = parsearConfiguracion(previo.configuracion);
+  const costoEnvio = Number(previo.costo_envio) || 0;
+  return Response.json({
+    trabajo_id: previo.id,
+    total: previo.total,
+    subtotal_impresion: previo.total - costoEnvio,
+    con_envio: !!previo.con_envio,
+    costo_envio: costoEnvio,
+    items: cfg.items || [],
+    repetido: true, // informativo: era un reintento; no se vuelve a notificar a nadie
+  });
+}
+
+const SQL_PEDIDO_POR_SESION = `SELECT id, user_id, total, costo_envio, con_envio, configuracion, zona_id,
+  turno_entrega_id, fecha_entrega, direccion_entrega FROM trabajos WHERE sesion_subida = ?`;
+
+// LEGACY (flujo viejo staging/ -> trabajos/{id}/). Solo para clientes con el app.js anterior
+// todavía cargado (service worker / pestañas abiertas durante el despliegue). Se puede borrar
+// cuando ya no queden. Mejoras respecto del código original: cada `get` se hace justo antes de
+// su `put` (antes se abrían todos al inicio y los bodies esperaban abiertos) y se mueve de a 4.
+async function confirmarArchivosLegacy(env, trabajoId, archivos) {
+  const resultado = new Array(archivos.length);
+  let proximo = 0;
+  const trabajador = async () => {
+    for (;;) {
+      const i = proximo++;
+      if (i >= archivos.length) return;
+      const a = archivos[i];
+      const keyFinal = `trabajos/${trabajoId}/${i + 1}-${sanitizarNombreArchivo(a.nombre || `archivo-${i + 1}`)}`;
+      try {
+        const obj = await env.BUCKET.get(a.r2_key);
+        if (!obj) throw new Error('El archivo ya no está en staging.');
+        await env.BUCKET.put(keyFinal, obj.body, {
+          httpMetadata: obj.httpMetadata,
+          customMetadata: obj.customMetadata,
+        });
+        await env.BUCKET.delete(a.r2_key);
+        resultado[i] = { ...a, r2_key: keyFinal };
+      } catch (err) {
+        console.error(`Error confirmando archivo ${a.r2_key} -> ${keyFinal}:`, err);
+        resultado[i] = { ...a, r2_key: a.r2_key, error_confirmacion: String((err && err.message) || err) };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, archivos.length) }, trabajador));
+  return resultado;
+}
 
 // En Pages Functions el contexto SÍ trae `waitUntil` (context.waitUntil, no
 // context.ctx.waitUntil): permite seguir trabajando después de responder.
@@ -35,7 +119,7 @@ export async function onRequestPost({ request, env, waitUntil }) {
     const userId = sessionData.user.id;
 
     const body = await request.json();
-    const { cliente, zona_id, turno_entrega_id, fecha_entrega, direccion_entrega, archivos, categoria } = body;
+    const { cliente, zona_id, turno_entrega_id, fecha_entrega, direccion_entrega, archivos, categoria, sesion_subida } = body;
 
     // Medio de pago elegido en el Paso 4 del wizard. Hoy el frontend NO lo manda
     // (decide recién al llamar a /api/checkout o /api/pago-transferencia), así
@@ -66,26 +150,63 @@ export async function onRequestPost({ request, env, waitUntil }) {
 
     const db = env.DB;
 
-    // Los archivos ya se subieron a R2 (staging) durante el paso de archivos. Acá
-    // confirmamos que cada uno realmente esté ahí antes de cobrar nada — si falta
-    // alguno (subida incompleta, o expiró por la regla de ciclo de vida de
-    // staging/), se corta el pedido.
-    const objetosStaging = [];
-    for (const a of archivos) {
-      if (!a.r2_key) {
-        return Response.json(
-          { error: `El archivo "${a.nombre || ''}" todavía no terminó de subirse. Esperá a que termine e intentá de nuevo.` },
-          { status: 400 }
-        );
+    // --- Archivos ---------------------------------------------------------
+    // Los archivos ya se subieron a R2 en el paso de archivos, a subidas/{sesion}/...
+    // (ver archivos.js). Acá solo se verifica que cada r2_key sea de ESTA sesión de subida
+    // (antes el cliente podía mandar cualquier key y el servidor la movía y borraba) y que
+    // exista, con un único `list` por prefijo.
+    const keys = archivos.map(a => a && a.r2_key);
+    const faltante = archivos.findIndex(a => !a || !a.r2_key);
+    if (faltante !== -1) {
+      return Response.json(
+        { error: `El archivo "${(archivos[faltante] && archivos[faltante].nombre) || ''}" todavía no terminó de subirse. Esperá a que termine e intentá de nuevo.` },
+        { status: 400 }
+      );
+    }
+
+    const sesionNueva = typeof sesion_subida === 'string' && REGEX_SESION.test(sesion_subida) ? sesion_subida : null;
+    let modoArchivos;     // 'subidas' (flujo actual) | 'legacy' (flujo viejo, ver confirmarArchivosLegacy)
+    let sesionArchivos;
+    if (sesionNueva && keys.every(k => typeof k === 'string' && k.startsWith(`subidas/${sesionNueva}/`))) {
+      modoArchivos = 'subidas';
+      sesionArchivos = sesionNueva;
+    } else if (keys.every(k => typeof k === 'string' && k.startsWith('staging/'))) {
+      const sesiones = new Set(keys.map(k => k.split('/')[1]));
+      const unica = [...sesiones][0];
+      if (sesiones.size !== 1 || !REGEX_SESION.test(unica || '')) {
+        return Response.json({ error: 'Los archivos del pedido no son válidos. Recargá la página y volvé a cargarlos.' }, { status: 400 });
       }
-      const obj = await env.BUCKET.get(a.r2_key);
-      if (!obj) {
+      modoArchivos = 'legacy';
+      sesionArchivos = unica;
+    } else {
+      return Response.json({ error: 'Los archivos del pedido no son válidos. Recargá la página y volvé a cargarlos.' }, { status: 400 });
+    }
+
+    // Idempotencia: si esta sesión de subida ya generó un pedido, un reintento (timeout,
+    // doble toque, falló el checkout y el cliente vuelve a tocar "Pagar") devuelve ese pedido
+    // en vez de crear uno duplicado. Va ANTES de validar cupo: el propio pedido ya cuenta
+    // para el cupo del turno y haría fallar su propio reintento.
+    if (modoArchivos === 'subidas') {
+      const previo = await db.prepare(SQL_PEDIDO_POR_SESION).bind(sesionArchivos).first();
+      if (previo) {
+        if (previo.user_id !== userId) {
+          return Response.json({ error: 'Esta carga de archivos ya fue usada. Recargá la página para armar un pedido nuevo.' }, { status: 409 });
+        }
+        if (!esMismoPedido(previo, { archivos, zona_id, turno_entrega_id, fecha_entrega, direccion_entrega })) {
+          return Response.json({ error: 'Ya generaste un pedido con estos archivos y otros datos. Recargá la página para armar uno nuevo.' }, { status: 409 });
+        }
+        return respuestaDePedidoExistente(previo);
+      }
+    }
+
+    const existentes = await listarObjetos(env.BUCKET, `${modoArchivos === 'subidas' ? 'subidas' : 'staging'}/${sesionArchivos}/`);
+    for (const a of archivos) {
+      if (!existentes.get(a.r2_key)) { // ausente o de 0 bytes
         return Response.json(
           { error: `No encontramos el archivo "${a.nombre || ''}" subido. Volvé al paso de archivos y volvé a cargarlo.` },
           { status: 410 }
         );
       }
-      objetosStaging.push(obj);
     }
 
     // Precio recalculado en servidor — nunca se confía en el total del cliente.
@@ -185,38 +306,34 @@ export async function onRequestPost({ request, env, waitUntil }) {
     const totalConEnvio = total + costo_envio;
     const configuracionInicial = JSON.stringify({ archivos, items });
 
-    const insertTrabajo = await db.prepare(
-      `INSERT INTO trabajos (user_id, configuracion, estado, total, direccion_entrega, fecha_entrega, zona_id, turno_entrega_id, categoria_id, con_envio, costo_envio, pagado)
-       VALUES (?, ?, 'pendiente', ?, ?, ?, ?, ?, ?, ?, ?, 0)`
-    ).bind(userId, configuracionInicial, totalConEnvio, direccion_entrega, fecha_entrega, zona_id, turno_entrega_id, categoriaId, con_envio ? 1 : 0, costo_envio).run();
-    const trabajoId = insertTrabajo.meta.last_row_id;
-
-    // Confirmamos cada archivo: lo copiamos de staging/ a trabajos/{id}/ (server-side,
-    // sin pasar por el navegador) y borramos el original de staging. Si algo falla acá,
-    // el trabajo ya existe igual — dejamos constancia del error en la configuración
-    // en vez de perder el pedido ya pagado/por pagar.
-    const archivosConfirmados = [];
-    for (let i = 0; i < archivos.length; i++) {
-      const a = archivos[i];
-      const obj = objetosStaging[i];
-      const nombreSanitizado = sanitizarNombreArchivo(a.nombre || `archivo-${i + 1}`);
-      const keyFinal = `trabajos/${trabajoId}/${i + 1}-${nombreSanitizado}`;
-      try {
-        await env.BUCKET.put(keyFinal, obj.body, {
-          httpMetadata: obj.httpMetadata,
-          customMetadata: obj.customMetadata,
-        });
-        await env.BUCKET.delete(a.r2_key);
-        archivosConfirmados.push({ ...a, r2_key: keyFinal });
-      } catch (err) {
-        console.error(`Error confirmando archivo ${a.r2_key} -> ${keyFinal}:`, err);
-        archivosConfirmados.push({ ...a, r2_key: a.r2_key, error_confirmacion: String((err && err.message) || err) });
+    // Flujo actual: la r2_key ya es la definitiva, la configuración se guarda completa en el
+    // INSERT y no hay nada que mover. `sesion_subida` (UNIQUE) cubre el doble toque
+    // simultáneo: el segundo INSERT falla y se devuelve el pedido que ganó.
+    let trabajoId;
+    try {
+      const insertTrabajo = await db.prepare(
+        `INSERT INTO trabajos (user_id, configuracion, estado, total, direccion_entrega, fecha_entrega, zona_id, turno_entrega_id, categoria_id, con_envio, costo_envio, pagado, sesion_subida)
+         VALUES (?, ?, 'pendiente', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
+      ).bind(userId, configuracionInicial, totalConEnvio, direccion_entrega, fecha_entrega, zona_id, turno_entrega_id, categoriaId,
+        con_envio ? 1 : 0, costo_envio, modoArchivos === 'subidas' ? sesionArchivos : null).run();
+      trabajoId = insertTrabajo.meta.last_row_id;
+    } catch (err) {
+      const msg = String((err && err.message) || err);
+      if (modoArchivos === 'subidas' && /UNIQUE/i.test(msg) && msg.includes('sesion_subida')) {
+        const previo = await db.prepare(SQL_PEDIDO_POR_SESION).bind(sesionArchivos).first();
+        if (previo && previo.user_id === userId) return respuestaDePedidoExistente(previo);
+        return Response.json({ error: 'Esta carga de archivos ya fue usada. Recargá la página para armar un pedido nuevo.' }, { status: 409 });
       }
+      throw err;
     }
 
-    await db.prepare('UPDATE trabajos SET configuracion = ? WHERE id = ?')
-      .bind(JSON.stringify({ archivos: archivosConfirmados, items }), trabajoId)
-      .run();
+    // LEGACY: solo el flujo viejo (staging/) necesita mover archivos y reescribir la config.
+    if (modoArchivos === 'legacy') {
+      const archivosConfirmados = await confirmarArchivosLegacy(env, trabajoId, archivos);
+      await db.prepare('UPDATE trabajos SET configuracion = ? WHERE id = ?')
+        .bind(JSON.stringify({ archivos: archivosConfirmados, items }), trabajoId)
+        .run();
+    }
 
     // Notificación al Panel — sin cambios respecto al código actual (ver
     // PROJECT_HANDOFF.md sección 8): sigue siendo un `await` simple sin
