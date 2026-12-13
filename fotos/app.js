@@ -1174,6 +1174,8 @@ async function renderResumenFinal() {
     rowEnvio.innerHTML = `<div><div class="name">${etiquetaEnvio}</div></div><div class="val">${money(envio.costo_envio)}</div>`;
     body.appendChild(rowEnvio);
     document.getElementById('finalTotal').textContent = money(subtotalFotos + envio.costo_envio);
+    envioCache.set(claveEnvio(resultadoEntrega.zona), envio); // la barra inferior usa este mismo valor
+    updateNavState();
   } catch (err) {
     console.error('No se pudo calcular el envío:', err);
   }
@@ -1317,6 +1319,51 @@ function updateStepline() {
     tick.classList.toggle('is-done', n < state.step);
   });
 }
+/* =========================================================
+   TOTAL DE LA BARRA INFERIOR = fotos + envío
+   El costo de envío no se calcula en el cliente: lo da /api/envio (precio fijo por zona con descuento
+   por volumen según el total de copias). Se guarda por zona + cantidad para no pedirlo en cada repintado;
+   el resumen del Paso 4 lo vuelve a pedir y actualiza este mismo valor, así la barra y el resumen coinciden.
+   ========================================================= */
+const envioCache = new Map();       // 'zonaId|cantidad' -> respuesta de /api/envio (o { fallo: true })
+const envioEnCurso = new Set();
+
+function cantidadParaEnvio() {
+  let total = 0;
+  files.forEach(entry => { total += copiasDe(entry); });
+  return total;
+}
+function claveEnvio(zona) { return zona.id + '|' + cantidadParaEnvio(); }
+
+// Costo de envío ya conocido de la zona elegida. Devuelve 0 en el Paso 1, mientras no haya zona elegida o
+// mientras llega la respuesta; cuando llega, se repinta la barra.
+function envioParaBarra() {
+  if (state.step < 2) return 0;
+  // Con entrega.getZona() el envío se suma apenas se elige la zona (aunque falte turno o dirección);
+  // con un entrega.js viejo (sin getZona) se espera a que la entrega esté completa.
+  const zona = typeof entrega.getZona === 'function' ? entrega.getZona() : ((entrega.getResultado() || {}).zona);
+  if (!zona) return 0;
+  const clave = claveEnvio(zona);
+  const e = envioCache.get(clave);
+  if (e) return e.fallo ? 0 : (Number(e.costo_envio) || 0);
+  pedirEnvioParaBarra(zona, clave);
+  return 0;
+}
+async function pedirEnvioParaBarra(zona, clave) {
+  if (envioEnCurso.has(clave)) return;
+  envioEnCurso.add(clave);
+  try {
+    const qs = new URLSearchParams({ zona_id: zona.id, categoria: CATEGORIA, carillas: cantidadParaEnvio() });
+    envioCache.set(clave, await apiGet('/api/envio?' + qs.toString()));
+  } catch (err) {
+    console.error('No se pudo calcular el envío para la barra de total:', err);
+    envioCache.set(clave, { fallo: true }); // sin reintento en bucle; se reintenta si cambia la zona o la cantidad
+  } finally {
+    envioEnCurso.delete(clave);
+  }
+  updateNavState();
+}
+
 function updateNavState() {
   document.getElementById('btnBack').style.visibility = (state.step === 1 || state.checkoutConfirmado) ? 'hidden' : 'visible';
   const btnNext = document.getElementById('btnNext');
@@ -1341,7 +1388,7 @@ function updateNavState() {
   });
   const peek = document.getElementById('pricePeek');
   if (files.size > 0) {
-    peek.innerHTML = '<span class="amt">' + money(calcularTotalPedido()) + '</span>';
+    peek.innerHTML = '<span class="amt">' + money(calcularTotalPedido() + envioParaBarra()) + '</span>';
   } else {
     peek.textContent = '';
   }

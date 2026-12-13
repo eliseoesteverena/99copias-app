@@ -28,6 +28,7 @@
 //   entrega.setUltimaEntrega({ zona_id, turno_entrega_id }); // Caso C, opcional
 //   entrega.esValido();
 //   entrega.getResultado(); // { zona, fecha, turno, direccion } | null
+//   entrega.getZona();      // zona elegida ({ id, nombre, precio_envio, es_retiro }) aunque falte turno/dirección, o null
 
 function createEntregaStep({ mount, categoria, carillasProvider, cargaProvider, onValidChange }) {
   const LS_ZONA_ID = 'wizard.entrega.zonaId';
@@ -104,6 +105,12 @@ function createEntregaStep({ mount, categoria, carillasProvider, cargaProvider, 
   function getResultado() {
     if (!esValido()) return null;
     return { zona: state.zona, fecha: state.fecha, turno: state.turno, direccion: direccionFinal() };
+  }
+
+  // Zona elegida, aunque todavía falten fecha, turno o dirección (getResultado() devuelve null hasta que
+  // está todo completo). Lo usa el wizard para mostrar el costo de envío en la barra de total apenas se elige la zona.
+  function getZona() {
+    return state.zona;
   }
 
   function notificarValidez() {
@@ -584,5 +591,5 @@ function createEntregaStep({ mount, categoria, carillasProvider, cargaProvider, 
     }
   }
 
-  return { activar, esValido, getResultado, setUltimaEntrega, mostrarError };
+  return { activar, esValido, getResultado, getZona, setUltimaEntrega, mostrarError };
 }
