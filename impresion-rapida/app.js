@@ -154,8 +154,8 @@ function actualizarAvisoEscalas() {
       escalasUIEstado = 'cargando';
       const s = document.createElement('script');
       s.src = '/escalas.js';
-      s.onload = () => { escalasUIEstado = 'lista'; actualizarAvisoEscalas(); };
-      s.onerror = () => { escalasUIEstado = 'error'; }; // sin el módulo el wizard funciona igual, solo sin el aviso
+      s.onload = () => { escalasUIEstado = 'lista'; if (!window.EscalasUI) console.warn('[escalas] /escalas.js cargó pero no define EscalasUI (¿devolvió otra página?)'); actualizarAvisoEscalas(); };
+      s.onerror = () => { escalasUIEstado = 'error'; console.warn('[escalas] no se pudo cargar /escalas.js: el aviso de precios por cantidad no se mostrará'); }; // el wizard funciona igual, solo sin el aviso
       document.head.appendChild(s);
     }
     return;
@@ -173,6 +173,18 @@ function actualizarAvisoEscalas() {
   }
   avisoEscalas.actualizar();
 }
+
+// Diagnóstico: en la consola del navegador, ejecutar  __escalasDiag()  para ver por qué se muestra u oculta el aviso.
+window.__escalasDiag = () => ({
+  version: 'escalas-v5',
+  productosConEscalas: state.productos.filter(p => p.escalas && p.escalas.length).map(p => p.codigo + ' (' + p.escalas.length + ' tramos)'),
+  cantidades: carillasPorPrimario(),
+  moduloCargado: !!window.EscalasUI,
+  estadoCarga: escalasUIEstado,
+  ancla: !!document.getElementById('fileList'),
+  avisoEnPantalla: !!document.querySelector('.escalas-aviso'),
+  avisoVisible: !!(document.querySelector('.escalas-aviso') && !document.querySelector('.escalas-aviso').hidden),
+});
 
 // Calcula el detalle y total de un archivo (estimación en cliente).
 // `cantidades` (opcional) = resultado de carillasPorPrimario(); pasarlo cuando se recorren
