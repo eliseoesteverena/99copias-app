@@ -35,7 +35,7 @@ const entrega = createEntregaStep({
   categoria: CATEGORIA,
   carillasProvider: () => {
     let total = 0;
-    files.forEach(entry => { total += calcularFoto(entry).copias; });
+    files.forEach(entry => { total += copiasDe(entry); });
     return total;
   },
   // Cantidad por producto (tamaño = producto), para las reglas de producción por producto.
@@ -43,7 +43,7 @@ const entrega = createEntregaStep({
   cargaProvider: () => {
     const carga = {};
     files.forEach(entry => {
-      const copias = calcularFoto(entry).copias;
+      const copias = copiasDe(entry);
       const tamano = entry.settings.tamano;
       if (tamano) carga[tamano] = (carga[tamano] || 0) + copias;
       carga.suelto = (carga.suelto || 0) + copias;
@@ -69,15 +69,45 @@ function labelTamano(p) {
   const m = p.codigo.match(/^(\d+)x(\d+)/i);
   return m ? `${m[1]} x ${m[2]} cm` : p.descripcion;
 }
-function calcularFoto(entry) {
-  const copias = entry.settings.copias || 1;
-  const precioUnidad = precioPorCodigo(entry.settings.tamano);
+function copiasDe(entry) { return entry.settings.copias || 1; }
+
+// ESCALAS POR CANTIDAD — espejo de tramoPara() en functions/api/lib/precio.js (el servidor manda).
+// Tramo = el de mayor `desde` <= cantidad; sin escalas se usa productos.precio.
+function tramoPara(producto, cantidad) {
+  const escalas = (producto && producto.escalas) || [];
+  if (!escalas.length) return { precio: producto ? producto.precio : 0, desde: null };
+  let elegido = null;
+  escalas.forEach(e => { if (e.desde <= cantidad && (!elegido || e.desde > elegido.desde)) elegido = e; });
+  if (!elegido) elegido = escalas.reduce((a, b) => (b.desde < a.desde ? b : a));
+  return { precio: elegido.precio, desde: elegido.desde };
+}
+
+// Copias de cada tamaño en TODO el pedido (de eso depende el tramo de precio; en fotos
+// cada copia = 1 "carilla", igual que lo cuenta el servidor).
+function copiasPorTamano() {
+  const m = {};
+  files.forEach(entry => {
+    const t = entry.settings.tamano;
+    if (t) m[t] = (m[t] || 0) + copiasDe(entry);
+  });
+  return m;
+}
+
+// `cantidades` (opcional) = resultado de copiasPorTamano(); pasarlo al recorrer todas las fotos.
+function calcularFoto(entry, cantidades) {
+  const copias = copiasDe(entry);
+  const codigo = entry.settings.tamano;
+  const producto = productoPorCodigo(codigo);
+  const cant = cantidades || copiasPorTamano();
+  const tramo = producto ? tramoPara(producto, cant[codigo] || copias) : { precio: 0, desde: null };
+  const precioUnidad = tramo.precio;
   const total = copias * precioUnidad;
-  return { copias, precioUnidad, total };
+  return { copias, precioUnidad, escalaDesde: tramo.desde, total };
 }
 function calcularTotalPedido() {
   let total = 0;
-  files.forEach(entry => { total += calcularFoto(entry).total; });
+  const cantidades = copiasPorTamano();
+  files.forEach(entry => { total += calcularFoto(entry, cantidades).total; });
   return total;
 }
 function money(n) {
@@ -1078,8 +1108,9 @@ async function renderResumenFinal() {
   const body = document.getElementById('finalBody');
   body.innerHTML = '';
   let unidadesTotal = 0;
+  const cantidades = copiasPorTamano();
   files.forEach(entry => {
-    const calc = calcularFoto(entry);
+    const calc = calcularFoto(entry, cantidades);
     unidadesTotal += calc.copias;
     const p = productoPorCodigo(entry.settings.tamano);
     const row = document.createElement('div');

@@ -15,6 +15,11 @@
 //    por copia, no contra las páginas lógicas — lo que se anilla son hojas, no páginas.
 //  - Los productos se identifican por `codigo` (estable), nunca por `descripcion` (editable).
 //  - El precio final SIEMPRE se recalcula acá, nunca se confía en el total que manda el cliente.
+//  - ESCALAS POR CANTIDAD (solo productos primarios, tabla `productos_escalas`): el precio unitario
+//    depende de la cantidad TOTAL de carillas de ese producto en el pedido (suma de todos los archivos),
+//    no de cada archivo por separado. Todo el producto se cobra al precio del tramo que corresponda
+//    (no es acumulativo): tramo = el de mayor `desde` ≤ cantidad. El último tramo es siempre abierto.
+//    Un producto SIN escalas se cobra con `productos.precio`, exactamente como antes.
 
 const PAGINAS_POR_CARILLA_VALIDAS = [1, 2, 4, 6];
 
@@ -39,6 +44,7 @@ function contarPaginasEnRango(rango, totalPaginas) {
 
 // Trae el catálogo utilizable por una categoría: los productos propios de esa categoría
 // + los transversales (categoria_id NULL, ej. los acabados). Indexado por `codigo`.
+// Cada producto trae `escalas`: [{ desde, precio }] ordenado por `desde` ([] si no tiene).
 export async function catalogoDeCategoria(db, categoriaCodigo) {
   const { results: productos } = await db.prepare(
     `SELECT p.id, p.descripcion, p.precio, p.jerarquia, p.codigo, p.paginas_minimas
@@ -48,10 +54,54 @@ export async function catalogoDeCategoria(db, categoriaCodigo) {
         AND (c.codigo = ? OR p.categoria_id IS NULL)`
   ).bind(categoriaCodigo).all();
 
+  // Una sola consulta (constante, no depende de la cantidad de archivos del pedido).
+  let escalas = [];
+  try {
+    const r = await db.prepare(
+      `SELECT e.producto_id, e.cantidad_desde AS desde, e.precio
+         FROM productos_escalas e
+        WHERE e.producto_id IN (
+                SELECT p.id FROM productos p
+                  LEFT JOIN categorias c ON c.id = p.categoria_id
+                 WHERE p.habilitado = 1 AND (c.codigo = ? OR p.categoria_id IS NULL))
+        ORDER BY e.producto_id, e.cantidad_desde`
+    ).bind(categoriaCodigo).all();
+    escalas = r.results || [];
+  } catch (err) {
+    // Si todavía no se corrió la migración, el sistema se comporta como antes (sin escalas).
+    if (/no such table/i.test(String((err && err.message) || err))) {
+      console.warn('productos_escalas no existe: se calcula solo con productos.precio (¿falta la migración?)');
+    } else {
+      throw err;
+    }
+  }
+  const escalasPorProducto = new Map();
+  for (const e of escalas) {
+    if (!escalasPorProducto.has(e.producto_id)) escalasPorProducto.set(e.producto_id, []);
+    escalasPorProducto.get(e.producto_id).push({ desde: e.desde, precio: e.precio });
+  }
+  for (const p of productos) p.escalas = escalasPorProducto.get(p.id) || [];
+
   const porCodigo = Object.fromEntries(productos.filter(p => p.codigo).map(p => [p.codigo, p]));
   const primarios = productos.filter(p => p.jerarquia === 'primario');
   const secundarios = productos.filter(p => p.jerarquia === 'secundario');
   return { productos, porCodigo, primarios, secundarios };
+}
+
+// Precio unitario de un producto para una cantidad total dada.
+// Devuelve { precio, desde }: `desde` es el mínimo del tramo aplicado, o null si el producto no tiene
+// escalas (se usa productos.precio). Con escalas elige el tramo de mayor `desde` ≤ cantidad; si la
+// cantidad quedara por debajo del primer tramo (dato mal cargado) usa el primero.
+// (El cliente tiene un espejo de esta función en cada app.js.)
+export function tramoPara(producto, cantidad) {
+  const escalas = producto.escalas || [];
+  if (!escalas.length) return { precio: producto.precio, desde: null };
+  let elegido = null;
+  for (const e of escalas) {
+    if (e.desde <= cantidad && (!elegido || e.desde > elegido.desde)) elegido = e;
+  }
+  if (!elegido) elegido = escalas.reduce((a, b) => (b.desde < a.desde ? b : a));
+  return { precio: elegido.precio, desde: elegido.desde };
 }
 
 // archivos: [{ paginas, copias, rango, primario, acabado, paginas_por_carilla }]
@@ -63,8 +113,10 @@ export async function calcularPrecio(db, archivos, categoriaCodigo) {
     throw new Error(`No hay ningún producto primario habilitado para la categoría "${categoriaCodigo}".`);
   }
 
-  const items = [];
-  let total = 0;
+  // Pasada 1: validar cada archivo y contar. Además se suman las carillas de cada producto primario
+  // en TODO el pedido, porque de ese total depende el tramo de precio (escalas por cantidad).
+  const parciales = [];
+  const carillasPorPrimario = {};
 
   for (const a of archivos) {
     const totalPaginas = Math.max(1, parseInt(a.paginas, 10) || 1);
@@ -82,7 +134,6 @@ export async function calcularPrecio(db, archivos, categoriaCodigo) {
     if (!primario || primario.jerarquia !== 'primario') {
       throw new Error(`Producto primario inválido o no disponible: "${a.primario || ''}"`);
     }
-    const subtotalPrimario = carillas * primario.precio;
 
     const secundario = porCodigo[a.acabado];
     if (!secundario || secundario.jerarquia !== 'secundario') {
@@ -94,23 +145,44 @@ export async function calcularPrecio(db, archivos, categoriaCodigo) {
         `pero "${secundario.descripcion}" requiere un mínimo de ${secundario.paginas_minimas}.`
       );
     }
-    const subtotalSecundario = copias * secundario.precio;
 
+    carillasPorPrimario[primario.codigo] = (carillasPorPrimario[primario.codigo] || 0) + carillas;
+    parciales.push({ a, copias, paginasSeleccionadas, paginasPorCarilla, hojasFisicas, carillas, primario, secundario });
+  }
+
+  // Pasada 2: precio unitario según la cantidad total del producto, y subtotales por archivo.
+  const tramoDe = {};
+  for (const codigo of Object.keys(carillasPorPrimario)) {
+    tramoDe[codigo] = tramoPara(porCodigo[codigo], carillasPorPrimario[codigo]);
+  }
+
+  const items = [];
+  let total = 0;
+
+  for (const p of parciales) {
+    const tramo = tramoDe[p.primario.codigo];
+    const subtotalPrimario = p.carillas * tramo.precio;
+    const subtotalSecundario = p.copias * p.secundario.precio;
     const totalArchivo = subtotalPrimario + subtotalSecundario;
     total += totalArchivo;
 
     items.push({
-      nombre: a.nombre || null,
-      paginas: paginasSeleccionadas,
-      paginas_por_carilla: paginasPorCarilla,
-      hojas_fisicas: hojasFisicas,
-      copias,
-      carillas,
-      producto_primario_id: primario.id,
-      producto_primario: primario.codigo,
+      nombre: p.a.nombre || null,
+      paginas: p.paginasSeleccionadas,
+      paginas_por_carilla: p.paginasPorCarilla,
+      hojas_fisicas: p.hojasFisicas,
+      copias: p.copias,
+      carillas: p.carillas,
+      producto_primario_id: p.primario.id,
+      producto_primario: p.primario.codigo,
+      // Escalas: precio unitario aplicado, mínimo del tramo (null = producto sin escalas) y
+      // carillas de ese producto en todo el pedido (la cantidad que determinó el tramo).
+      precio_unitario_primario: tramo.precio,
+      escala_primario_desde: tramo.desde,
+      carillas_primario_pedido: carillasPorPrimario[p.primario.codigo],
       subtotal_primario: subtotalPrimario,
-      producto_secundario_id: secundario.id,
-      producto_secundario: secundario.codigo,
+      producto_secundario_id: p.secundario.id,
+      producto_secundario: p.secundario.codigo,
       subtotal_secundario: subtotalSecundario,
       total: totalArchivo,
     });
