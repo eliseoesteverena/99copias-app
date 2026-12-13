@@ -141,6 +141,39 @@ function carillasPorPrimario() {
 
 function hayEscalas() { return state.productos.some(p => p.escalas && p.escalas.length); }
 
+// --- Aviso "hay precios por cantidad" + modal "Ver escalas de precios" (módulo compartido /escalas.js) ---
+// Solo existe si algún producto de la categoría tiene escalas: si no hay, no se descarga el módulo ni se
+// crea ningún elemento. Se muestra únicamente mientras el pedido está en el primer tramo de algún producto.
+let avisoEscalas = null;
+let escalasUIEstado = 'sin-cargar'; // 'sin-cargar' | 'cargando' | 'lista' | 'error'
+function actualizarAvisoEscalas() {
+  if (!hayEscalas()) return;
+  if (escalasUIEstado === 'error') return;
+  if (!window.EscalasUI) {
+    if (escalasUIEstado === 'sin-cargar') {
+      escalasUIEstado = 'cargando';
+      const s = document.createElement('script');
+      s.src = '/escalas.js';
+      s.onload = () => { escalasUIEstado = 'lista'; actualizarAvisoEscalas(); };
+      s.onerror = () => { escalasUIEstado = 'error'; }; // sin el módulo el wizard funciona igual, solo sin el aviso
+      document.head.appendChild(s);
+    }
+    return;
+  }
+  if (!avisoEscalas) {
+    avisoEscalas = window.EscalasUI.crearAviso({
+      anchor: () => document.getElementById('fileList'),
+      where: 'before',
+      getProductos: () => state.productos,
+      getCantidades: carillasPorPrimario,
+      getMoney: () => money,
+      unidadSing: 'carilla',
+      unidadPlural: 'carillas',
+    });
+  }
+  avisoEscalas.actualizar();
+}
+
 // Calcula el detalle y total de un archivo (estimación en cliente).
 // `cantidades` (opcional) = resultado de carillasPorPrimario(); pasarlo cuando se recorren
 // todos los archivos para no recalcularlo por cada uno.
@@ -992,6 +1025,7 @@ function updateNavState() {
   } else {
     peek.textContent = '';
   }
+  actualizarAvisoEscalas();
   actualizarMensajeSubida();
 }
 

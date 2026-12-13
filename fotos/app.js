@@ -70,6 +70,40 @@ function labelTamano(p) {
   return m ? `${m[1]} x ${m[2]} cm` : p.descripcion;
 }
 function copiasDe(entry) { return entry.settings.copias || 1; }
+function hayEscalas() { return state.productos.some(p => p.escalas && p.escalas.length); }
+
+// --- Aviso "hay precios por cantidad" + modal "Ver escalas de precios" (módulo compartido /escalas.js) ---
+// Solo existe si algún producto de la categoría tiene escalas: si no hay, no se descarga el módulo ni se
+// crea ningún elemento. Se muestra únicamente mientras el pedido está en el primer tramo de algún producto.
+let avisoEscalas = null;
+let escalasUIEstado = 'sin-cargar'; // 'sin-cargar' | 'cargando' | 'lista' | 'error'
+function actualizarAvisoEscalas() {
+  if (!hayEscalas()) return;
+  if (escalasUIEstado === 'error') return;
+  if (!window.EscalasUI) {
+    if (escalasUIEstado === 'sin-cargar') {
+      escalasUIEstado = 'cargando';
+      const s = document.createElement('script');
+      s.src = '/escalas.js';
+      s.onload = () => { escalasUIEstado = 'lista'; actualizarAvisoEscalas(); };
+      s.onerror = () => { escalasUIEstado = 'error'; }; // sin el módulo el wizard funciona igual, solo sin el aviso
+      document.head.appendChild(s);
+    }
+    return;
+  }
+  if (!avisoEscalas) {
+    avisoEscalas = window.EscalasUI.crearAviso({
+      anchor: () => document.getElementById('peFilmstrip'),
+      where: 'after',
+      getProductos: () => state.productos,
+      getCantidades: copiasPorTamano,
+      getMoney: () => money,
+      unidadSing: 'foto',
+      unidadPlural: 'fotos',
+    });
+  }
+  avisoEscalas.actualizar();
+}
 
 // ESCALAS POR CANTIDAD — espejo de tramoPara() en functions/api/lib/precio.js (el servidor manda).
 // Tramo = el de mayor `desde` <= cantidad; sin escalas se usa productos.precio.
@@ -1311,6 +1345,7 @@ function updateNavState() {
   } else {
     peek.textContent = '';
   }
+  actualizarAvisoEscalas();
 }
 function goToStep(n) {
   document.getElementById('panel-' + state.step).classList.remove('is-active');
