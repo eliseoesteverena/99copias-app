@@ -85,15 +85,16 @@ function actualizarAvisoEscalas() {
       escalasUIEstado = 'cargando';
       const s = document.createElement('script');
       s.src = '/escalas.js';
-      s.onload = () => { escalasUIEstado = 'lista'; actualizarAvisoEscalas(); };
-      s.onerror = () => { escalasUIEstado = 'error'; }; // sin el módulo el wizard funciona igual, solo sin el aviso
+      s.onload = () => { escalasUIEstado = 'lista'; if (!window.EscalasUI) console.warn('[escalas] /escalas.js cargó pero no define EscalasUI (¿devolvió otra página?)'); actualizarAvisoEscalas(); };
+      s.onerror = () => { escalasUIEstado = 'error'; console.warn('[escalas] no se pudo cargar /escalas.js: el aviso de precios por cantidad no se mostrará'); }; // el wizard funciona igual, solo sin el aviso
       document.head.appendChild(s);
     }
     return;
   }
   if (!avisoEscalas) {
     avisoEscalas = window.EscalasUI.crearAviso({
-      anchor: () => document.getElementById('peFilmstrip'),
+      // Debajo del carrusel de miniaturas, como hijo del editor (no dentro del contenedor del carrusel, que puede recortar).
+      anchor: () => document.querySelector('.pe-filmstrip-wrap') || document.getElementById('peFilmstrip'),
       where: 'after',
       getProductos: () => state.productos,
       getCantidades: copiasPorTamano,
@@ -104,6 +105,18 @@ function actualizarAvisoEscalas() {
   }
   avisoEscalas.actualizar();
 }
+
+// Diagnóstico: en la consola del navegador, ejecutar  __escalasDiag()  para ver por qué se muestra u oculta el aviso.
+window.__escalasDiag = () => ({
+  version: 'escalas-v5',
+  productosConEscalas: state.productos.filter(p => p.escalas && p.escalas.length).map(p => p.codigo + ' (' + p.escalas.length + ' tramos)'),
+  cantidades: copiasPorTamano(),
+  moduloCargado: !!window.EscalasUI,
+  estadoCarga: escalasUIEstado,
+  ancla: !!document.querySelector('.pe-filmstrip-wrap') || document.getElementById('peFilmstrip'),
+  avisoEnPantalla: !!document.querySelector('.escalas-aviso'),
+  avisoVisible: !!(document.querySelector('.escalas-aviso') && !document.querySelector('.escalas-aviso').hidden),
+});
 
 // ESCALAS POR CANTIDAD — espejo de tramoPara() en functions/api/lib/precio.js (el servidor manda).
 // Tramo = el de mayor `desde` <= cantidad; sin escalas se usa productos.precio.
