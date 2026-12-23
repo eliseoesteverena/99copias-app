@@ -1,25 +1,26 @@
 // Cálculo de precio — única fuente de verdad, corre en el servidor.
 //
 // Reglas:
-//  - 1 página = 1 carilla, siempre (el faz simple/doble no cambia el conteo de carillas,
-//    es un dato operativo para el taller).
-//  - "Páginas por carilla" (1/2/4/6) es imposición: cuántas páginas lógicas entran en una
-//    hoja física. hojas_fisicas = ceil(páginas_del_rango / páginas_por_carilla) — es lo que
-//    efectivamente se imprime y se factura por copia. carillas = hojas_fisicas × copias.
-//  - Cada archivo elige UN producto "primario" (jerarquia='primario') — ej. ByN o Color —
-//    y se cobra por carilla × copias. Puede haber más de un primario habilitado a la vez
-//    dentro de una categoría; el archivo tiene que indicar cuál eligió (a.primario, un código).
-//  - Cada archivo elige UN acabado (Suelto / Abrochado / Anillado / Clip), producto
-//    "secundario", independiente del primario. Se cobra 1 vez por cada copia del archivo.
-//    El mínimo de páginas de un acabado (ej. Anillado) se compara contra las HOJAS FÍSICAS
-//    por copia, no contra las páginas lógicas — lo que se anilla son hojas, no páginas.
-//  - Los productos se identifican por `codigo` (estable), nunca por `descripcion` (editable).
-//  - El precio final SIEMPRE se recalcula acá, nunca se confía en el total que manda el cliente.
-//  - ESCALAS POR CANTIDAD (solo productos primarios, tabla `productos_escalas`): el precio unitario
-//    depende de la cantidad TOTAL de carillas de ese producto en el pedido (suma de todos los archivos),
-//    no de cada archivo por separado. Todo el producto se cobra al precio del tramo que corresponda
-//    (no es acumulativo): tramo = el de mayor `desde` ≤ cantidad. El último tramo es siempre abierto.
-//    Un producto SIN escalas se cobra con `productos.precio`, exactamente como antes.
+//  - 1 página = 1 carilla, siempre. "Páginas por carilla" (1/2/4/6) es imposición: cuántas páginas lógicas
+//    entran en un lado impreso. hojas_fisicas = ceil(páginas_del_rango / páginas_por_carilla) = lados impresos
+//    por copia; carillas = hojas_fisicas × copias. (Ojo: `hojas_fisicas` es en realidad "lados" por copia.)
+//  - Cada archivo elige UN producto "primario" (jerarquia='primario') — ej. ByN o Color — y UN acabado
+//    ("secundario"), que se cobra 1 vez por copia. El mínimo de un acabado se compara contra hojas_fisicas.
+//  - Los productos se identifican por `codigo`. El precio final SIEMPRE se recalcula acá.
+//  - ESCALAS POR CANTIDAD (solo primarios): todo el producto se cobra al precio del tramo que corresponde a la
+//    cantidad total del pedido (no acumulativo; tramo = el de mayor `desde` ≤ cantidad; último tramo abierto).
+//
+//  - FAZ SIMPLE / DOBLE (nuevo). Un producto primario puede tener precios propios de doble faz
+//    (`productos.precio_doble` fijo, y/o tramos en `productos_escalas_doble`). Mientras NO los tenga, se cobra
+//    exactamente como antes: por carilla, con el tramo según el total de carillas ("modo carilla").
+//    Cuando los tiene ("modo hoja"):
+//      · la unidad de cobro es la HOJA DE PAPEL: simple = 1 hoja por carilla; doble = ceil(lados / 2) hojas por
+//        copia (una hoja doble faz = 2 carillas);
+//      · cada faz tiene su propia lista de precios y cuenta sus propias hojas para elegir el tramo
+//        (hojas simple → `escalas`/`precio`; hojas doble → `escalas_doble`/`precio_doble`);
+//      · la doble faz solo cuenta si el archivo tiene al menos 2 lados por copia (con 1 no hay dorso); las
+//        imágenes y cualquier faz distinta de 'doble' cuentan como simple.
+//    En ambos modos `items[].carillas` es lo de siempre (lo usan producción, envío y reportes).
 
 const PAGINAS_POR_CARILLA_VALIDAS = [1, 2, 4, 6];
 
@@ -42,45 +43,68 @@ function contarPaginasEnRango(rango, totalPaginas) {
   return set.size || totalPaginas;
 }
 
+const SIN_COLUMNA = /no such column/i;
+const SIN_TABLA = /no such table/i;
+const msg = (err) => String((err && err.message) || err);
+
 // Trae el catálogo utilizable por una categoría: los productos propios de esa categoría
 // + los transversales (categoria_id NULL, ej. los acabados). Indexado por `codigo`.
-// Cada producto trae `escalas`: [{ desde, precio }] ordenado por `desde` ([] si no tiene).
+// Cada producto trae `escalas` (tramos de simple faz, [] si no tiene), `escalas_doble` (tramos de doble faz) y
+// `precio_doble` (precio fijo por hoja de doble faz, null si no tiene).
 export async function catalogoDeCategoria(db, categoriaCodigo) {
-  const { results: productos } = await db.prepare(
-    `SELECT p.id, p.descripcion, p.precio, p.jerarquia, p.codigo, p.paginas_minimas
+  const sqlProductos = (conDoble) =>
+    `SELECT p.id, p.descripcion, p.precio, ${conDoble ? 'p.precio_doble,' : ''} p.jerarquia, p.codigo, p.paginas_minimas
        FROM productos p
        LEFT JOIN categorias c ON c.id = p.categoria_id
       WHERE p.habilitado = 1
-        AND (c.codigo = ? OR p.categoria_id IS NULL)`
-  ).bind(categoriaCodigo).all();
+        AND (c.codigo = ? OR p.categoria_id IS NULL)`;
 
-  // Una sola consulta (constante, no depende de la cantidad de archivos del pedido).
-  let escalas = [];
+  let productos;
   try {
-    const r = await db.prepare(
-      `SELECT e.producto_id, e.cantidad_desde AS desde, e.precio
-         FROM productos_escalas e
-        WHERE e.producto_id IN (
-                SELECT p.id FROM productos p
-                  LEFT JOIN categorias c ON c.id = p.categoria_id
-                 WHERE p.habilitado = 1 AND (c.codigo = ? OR p.categoria_id IS NULL))
-        ORDER BY e.producto_id, e.cantidad_desde`
-    ).bind(categoriaCodigo).all();
-    escalas = r.results || [];
+    ({ results: productos } = await db.prepare(sqlProductos(true)).bind(categoriaCodigo).all());
   } catch (err) {
-    // Si todavía no se corrió la migración, el sistema se comporta como antes (sin escalas).
-    if (/no such table/i.test(String((err && err.message) || err))) {
-      console.warn('productos_escalas no existe: se calcula solo con productos.precio (¿falta la migración?)');
-    } else {
+    // Migración de faz sin correr todavía: el sistema se comporta como antes (sin precios de doble faz).
+    if (!SIN_COLUMNA.test(msg(err))) throw err;
+    console.warn('productos.precio_doble no existe: se calcula sin precios de doble faz (¿falta migracion_faz_precios.sql?)');
+    ({ results: productos } = await db.prepare(sqlProductos(false)).bind(categoriaCodigo).all());
+  }
+
+  // Una consulta por tabla de tramos (constantes, no dependen de la cantidad de archivos del pedido).
+  const leerTramos = async (tabla) => {
+    try {
+      const r = await db.prepare(
+        `SELECT e.producto_id, e.cantidad_desde AS desde, e.precio
+           FROM ${tabla} e
+          WHERE e.producto_id IN (
+                  SELECT p.id FROM productos p
+                    LEFT JOIN categorias c ON c.id = p.categoria_id
+                   WHERE p.habilitado = 1 AND (c.codigo = ? OR p.categoria_id IS NULL))
+          ORDER BY e.producto_id, e.cantidad_desde`
+      ).bind(categoriaCodigo).all();
+      return r.results || [];
+    } catch (err) {
+      if (SIN_TABLA.test(msg(err))) {
+        console.warn(`${tabla} no existe: se calcula sin esas escalas (¿falta la migración?)`);
+        return [];
+      }
       throw err;
     }
+  };
+  const agrupar = (filas) => {
+    const m = new Map();
+    for (const e of filas) {
+      if (!m.has(e.producto_id)) m.set(e.producto_id, []);
+      m.get(e.producto_id).push({ desde: e.desde, precio: e.precio });
+    }
+    return m;
+  };
+  const simples = agrupar(await leerTramos('productos_escalas'));
+  const dobles = agrupar(await leerTramos('productos_escalas_doble'));
+  for (const p of productos) {
+    p.escalas = simples.get(p.id) || [];
+    p.escalas_doble = dobles.get(p.id) || [];
+    if (p.precio_doble === undefined) p.precio_doble = null;
   }
-  const escalasPorProducto = new Map();
-  for (const e of escalas) {
-    if (!escalasPorProducto.has(e.producto_id)) escalasPorProducto.set(e.producto_id, []);
-    escalasPorProducto.get(e.producto_id).push({ desde: e.desde, precio: e.precio });
-  }
-  for (const p of productos) p.escalas = escalasPorProducto.get(p.id) || [];
 
   const porCodigo = Object.fromEntries(productos.filter(p => p.codigo).map(p => [p.codigo, p]));
   const primarios = productos.filter(p => p.jerarquia === 'primario');
@@ -88,23 +112,43 @@ export async function catalogoDeCategoria(db, categoriaCodigo) {
   return { productos, porCodigo, primarios, secundarios };
 }
 
-// Precio unitario de un producto para una cantidad total dada.
-// Devuelve { precio, desde }: `desde` es el mínimo del tramo aplicado, o null si el producto no tiene
-// escalas (se usa productos.precio). Con escalas elige el tramo de mayor `desde` ≤ cantidad; si la
-// cantidad quedara por debajo del primer tramo (dato mal cargado) usa el primero.
+// ¿Este producto cobra por hoja de papel, con precios propios para simple y doble faz?
 // (El cliente tiene un espejo de esta función en cada app.js.)
-export function tramoPara(producto, cantidad) {
-  const escalas = producto.escalas || [];
-  if (!escalas.length) return { precio: producto.precio, desde: null };
+export function modoPorHoja(producto) {
+  return !!producto && (producto.precio_doble != null || (producto.escalas_doble || []).length > 0);
+}
+
+// Tramo de mayor `desde` ≤ cantidad; si la cantidad queda por debajo del primero (dato mal cargado) usa el primero.
+function elegirTramo(escalas, cantidad) {
   let elegido = null;
   for (const e of escalas) {
     if (e.desde <= cantidad && (!elegido || e.desde > elegido.desde)) elegido = e;
   }
-  if (!elegido) elegido = escalas.reduce((a, b) => (b.desde < a.desde ? b : a));
-  return { precio: elegido.precio, desde: elegido.desde };
+  return elegido || escalas.reduce((a, b) => (b.desde < a.desde ? b : a));
 }
 
-// archivos: [{ paginas, copias, rango, primario, acabado, paginas_por_carilla }]
+// Precio unitario (por carilla) de un producto para una cantidad total dada, con la lista de SIMPLE faz.
+// Devuelve { precio, desde }: `desde` es el mínimo del tramo aplicado, o null si no tiene escalas.
+export function tramoPara(producto, cantidad) {
+  const escalas = producto.escalas || [];
+  if (!escalas.length) return { precio: producto.precio, desde: null };
+  const t = elegirTramo(escalas, cantidad);
+  return { precio: t.precio, desde: t.desde };
+}
+
+// Precio por hoja según la faz. Simple = lista de simple faz. Doble = tramos de doble faz si los hay; si no, el
+// precio fijo `precio_doble` (y, sin ninguno, 2 × el precio simple, que es lo que se cobraba por carilla).
+export function tramoParaFaz(producto, cantidad, faz) {
+  if (faz !== 'doble') return tramoPara(producto, cantidad);
+  const escalas = producto.escalas_doble || [];
+  if (escalas.length) {
+    const t = elegirTramo(escalas, cantidad);
+    return { precio: t.precio, desde: t.desde };
+  }
+  return { precio: producto.precio_doble != null ? producto.precio_doble : producto.precio * 2, desde: null };
+}
+
+// archivos: [{ paginas, copias, rango, primario, acabado, paginas_por_carilla, faz }]
 // primario / acabado son códigos de producto (ej. 'byn_a4', 'anillado').
 export async function calcularPrecio(db, archivos, categoriaCodigo) {
   const { porCodigo, primarios } = await catalogoDeCategoria(db, categoriaCodigo);
@@ -113,10 +157,10 @@ export async function calcularPrecio(db, archivos, categoriaCodigo) {
     throw new Error(`No hay ningún producto primario habilitado para la categoría "${categoriaCodigo}".`);
   }
 
-  // Pasada 1: validar cada archivo y contar. Además se suman las carillas de cada producto primario
-  // en TODO el pedido, porque de ese total depende el tramo de precio (escalas por cantidad).
+  // Pasada 1: validar cada archivo y contar. Por cada producto primario se suman, en TODO el pedido, las carillas
+  // y las hojas de papel de cada faz: de eso depende el tramo de precio.
   const parciales = [];
-  const carillasPorPrimario = {};
+  const medidas = {}; // codigo -> { carillas, simple, doble }  (simple/doble = hojas de papel)
 
   for (const a of archivos) {
     const totalPaginas = Math.max(1, parseInt(a.paginas, 10) || 1);
@@ -129,6 +173,10 @@ export async function calcularPrecio(db, archivos, categoriaCodigo) {
     }
     const hojasFisicas = Math.ceil(paginasSeleccionadas / paginasPorCarilla);
     const carillas = hojasFisicas * copias;
+
+    // Faz efectiva: solo 'doble' cuenta como doble, y únicamente con al menos 2 lados por copia.
+    const faz = (a.faz === 'doble' && hojasFisicas >= 2) ? 'doble' : 'simple';
+    const hojasPapel = faz === 'doble' ? Math.ceil(hojasFisicas / 2) * copias : carillas;
 
     const primario = porCodigo[a.primario];
     if (!primario || primario.jerarquia !== 'primario') {
@@ -146,22 +194,25 @@ export async function calcularPrecio(db, archivos, categoriaCodigo) {
       );
     }
 
-    carillasPorPrimario[primario.codigo] = (carillasPorPrimario[primario.codigo] || 0) + carillas;
-    parciales.push({ a, copias, paginasSeleccionadas, paginasPorCarilla, hojasFisicas, carillas, primario, secundario });
+    const m = medidas[primario.codigo] || (medidas[primario.codigo] = { carillas: 0, simple: 0, doble: 0 });
+    m.carillas += carillas;
+    m[faz] += hojasPapel;
+    parciales.push({ a, copias, paginasSeleccionadas, paginasPorCarilla, hojasFisicas, carillas, faz, hojasPapel, primario, secundario });
   }
 
-  // Pasada 2: precio unitario según la cantidad total del producto, y subtotales por archivo.
-  const tramoDe = {};
-  for (const codigo of Object.keys(carillasPorPrimario)) {
-    tramoDe[codigo] = tramoPara(porCodigo[codigo], carillasPorPrimario[codigo]);
-  }
-
+  // Pasada 2: precio unitario según la cantidad correspondiente, y subtotales por archivo.
   const items = [];
   let total = 0;
 
   for (const p of parciales) {
-    const tramo = tramoDe[p.primario.codigo];
-    const subtotalPrimario = p.carillas * tramo.precio;
+    const m = medidas[p.primario.codigo];
+    const porHoja = modoPorHoja(p.primario);
+    // modo hoja: unidad = hoja de papel, tramo según las hojas de SU faz. modo carilla: como siempre.
+    const unidades = porHoja ? p.hojasPapel : p.carillas;
+    const cantidadTramo = porHoja ? m[p.faz] : m.carillas;
+    const tramo = porHoja ? tramoParaFaz(p.primario, cantidadTramo, p.faz) : tramoPara(p.primario, cantidadTramo);
+
+    const subtotalPrimario = unidades * tramo.precio;
     const subtotalSecundario = p.copias * p.secundario.precio;
     const totalArchivo = subtotalPrimario + subtotalSecundario;
     total += totalArchivo;
@@ -175,11 +226,17 @@ export async function calcularPrecio(db, archivos, categoriaCodigo) {
       carillas: p.carillas,
       producto_primario_id: p.primario.id,
       producto_primario: p.primario.codigo,
-      // Escalas: precio unitario aplicado, mínimo del tramo (null = producto sin escalas) y
-      // carillas de ese producto en todo el pedido (la cantidad que determinó el tramo).
+      // Faz efectiva y hojas de papel de este archivo (simple: = carillas; doble: la mitad, redondeando por copia).
+      faz: p.faz,
+      hojas_papel: p.hojasPapel,
+      // 'hoja' | 'carilla': unidad en la que se cobró `precio_unitario_primario` (y que multiplica `subtotal_primario`).
+      modo_precio: porHoja ? 'hoja' : 'carilla',
       precio_unitario_primario: tramo.precio,
       escala_primario_desde: tramo.desde,
-      carillas_primario_pedido: carillasPorPrimario[p.primario.codigo],
+      // Cantidad que determinó el tramo (hojas de esta faz en modo hoja; carillas del producto en modo carilla)
+      // y carillas del producto en todo el pedido.
+      cantidad_tramo: cantidadTramo,
+      carillas_primario_pedido: m.carillas,
       subtotal_primario: subtotalPrimario,
       producto_secundario_id: p.secundario.id,
       producto_secundario: p.secundario.codigo,

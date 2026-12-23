@@ -115,7 +115,20 @@ function medirArchivo(entry) {
   const paginasPorCarilla = entry.isImage ? 1 : (entry.settings.paginasPorCarilla || 1);
   const hojasFisicas = Math.ceil(paginas / paginasPorCarilla);
   const carillas = hojasFisicas * copias;
-  return { paginas, copias, paginasPorCarilla, hojasFisicas, carillas };
+  // Faz efectiva (espejo de calcularPrecio en el servidor): las imágenes son siempre simple y la doble faz solo
+  // cuenta con al menos 2 lados por copia. hojasPapel = hojas de papel: simple = carillas; doble = la mitad por copia.
+  const faz = (!entry.isImage && entry.settings.faz === 'doble' && hojasFisicas >= 2) ? 'doble' : 'simple';
+  const hojasPapel = faz === 'doble' ? Math.ceil(hojasFisicas / 2) * copias : carillas;
+  return { paginas, copias, paginasPorCarilla, hojasFisicas, carillas, faz, hojasPapel };
+}
+
+// Texto de la línea de medidas de una tarjeta ("12 pág. × 2 = 24 carillas → 12 hojas doble faz").
+function detalleMedida(calc) {
+  let t = calc.paginasPorCarilla > 1
+    ? `${calc.paginas} pág. ÷ ${calc.paginasPorCarilla} = ${calc.hojasFisicas} hojas × ${calc.copias} = ${calc.carillas} carillas`
+    : `${calc.paginas} pág. × ${calc.copias} = ${calc.carillas} carillas`;
+  if (calc.faz === 'doble') t += ` → ${calc.hojasPapel} hojas doble faz`;
+  return t;
 }
 
 // ESCALAS POR CANTIDAD — espejo de tramoPara() en functions/api/lib/precio.js (el servidor manda).
@@ -129,17 +142,54 @@ function tramoPara(producto, cantidad) {
   return { precio: elegido.precio, desde: elegido.desde };
 }
 
-// Carillas de cada producto primario en TODO el pedido (de eso depende el tramo de precio).
-function carillasPorPrimario() {
+// Precio por hoja según la faz — espejo de tramoParaFaz() en functions/api/lib/precio.js (el servidor manda).
+// Doble: tramos de doble faz si los hay; si no, el precio fijo `precio_doble` (y sin ninguno, 2 × el simple).
+function tramoParaFaz(producto, cantidad, faz) {
+  if (faz !== 'doble') return tramoPara(producto, cantidad);
+  const escalas = (producto && producto.escalas_doble) || [];
+  if (escalas.length) {
+    let elegido = null;
+    escalas.forEach(e => { if (e.desde <= cantidad && (!elegido || e.desde > elegido.desde)) elegido = e; });
+    if (!elegido) elegido = escalas.reduce((a, b) => (b.desde < a.desde ? b : a));
+    return { precio: elegido.precio, desde: elegido.desde };
+  }
+  return { precio: producto.precio_doble != null ? producto.precio_doble : producto.precio * 2, desde: null };
+}
+
+// ¿El producto cobra por hoja de papel con precios propios de simple y doble faz? (espejo de modoPorHoja())
+// Si no, se cobra como siempre: por carilla y con el tramo según el total de carillas.
+function productoPorHoja(p) {
+  return !!p && (p.precio_doble != null || (Array.isArray(p.escalas_doble) && p.escalas_doble.length > 0));
+}
+
+// Medidas de cada producto primario en TODO el pedido (de eso depende el tramo de precio):
+// carillas (modo carilla) y hojas de papel simple / doble (modo hoja).
+function medidasPorPrimario() {
   const m = {};
   files.forEach(entry => {
     const cod = entry.settings.primario;
-    if (cod) m[cod] = (m[cod] || 0) + medirArchivo(entry).carillas;
+    if (!cod) return;
+    const med = medirArchivo(entry);
+    const x = m[cod] || (m[cod] = { carillas: 0, simple: 0, doble: 0 });
+    x.carillas += med.carillas;
+    x[med.faz] += med.hojasPapel;
   });
   return m;
 }
 
-function hayEscalas() { return state.productos.some(p => p.escalas && p.escalas.length); }
+// Cantidad que determina el tramo de cada lista, por producto, para el aviso y el modal de escalas (escalas.js).
+// Simple: hojas simple en modo hoja, carillas en modo carilla. Doble: hojas doble.
+function cantidadesAviso(faz) {
+  const med = medidasPorPrimario(), out = {};
+  Object.keys(med).forEach(cod => {
+    out[cod] = faz === 'doble' ? med[cod].doble : (productoPorHoja(productoPorCodigo(cod)) ? med[cod].simple : med[cod].carillas);
+  });
+  return out;
+}
+
+function hayEscalas() {
+  return state.productos.some(p => (p.escalas && p.escalas.length) || (p.escalas_doble && p.escalas_doble.length));
+}
 
 // --- Aviso "hay precios por cantidad" + modal "Ver escalas de precios" (módulo compartido /escalas.js) ---
 // Solo existe si algún producto de la categoría tiene escalas: si no hay, no se descarga el módulo ni se
@@ -165,7 +215,8 @@ function actualizarAvisoEscalas() {
       anchor: () => document.getElementById('fileList'),
       where: 'before',
       getProductos: () => state.productos,
-      getCantidades: carillasPorPrimario,
+      getCantidades: () => cantidadesAviso('simple'),
+      getCantidadesDoble: () => cantidadesAviso('doble'),
       getMoney: () => money,
       unidadSing: 'carilla',
       unidadPlural: 'carillas',
@@ -178,7 +229,8 @@ function actualizarAvisoEscalas() {
 window.__escalasDiag = () => ({
   version: 'escalas-v5',
   productosConEscalas: state.productos.filter(p => p.escalas && p.escalas.length).map(p => p.codigo + ' (' + p.escalas.length + ' tramos)'),
-  cantidades: carillasPorPrimario(),
+  cantidades: medidasPorPrimario(),
+  productosPorHoja: state.productos.filter(productoPorHoja).map(p => p.codigo),
   moduloCargado: !!window.EscalasUI,
   estadoCarga: escalasUIEstado,
   ancla: !!document.getElementById('fileList'),
@@ -186,23 +238,28 @@ window.__escalasDiag = () => ({
   avisoVisible: !!(document.querySelector('.escalas-aviso') && !document.querySelector('.escalas-aviso').hidden),
 });
 
-// Calcula el detalle y total de un archivo (estimación en cliente).
-// `cantidades` (opcional) = resultado de carillasPorPrimario(); pasarlo cuando se recorren
-// todos los archivos para no recalcularlo por cada uno.
-function calcularArchivo(entry, cantidades) {
+// Calcula el detalle y total de un archivo (estimación en cliente; el servidor recalcula).
+// `medidas` (opcional) = resultado de medidasPorPrimario(); pasarlo cuando se recorren todos los archivos
+// para no recalcularlo por cada uno.
+function calcularArchivo(entry, medidas) {
   const medida = medirArchivo(entry);
-  const { copias, carillas } = medida;
+  const { copias, carillas, faz, hojasPapel } = medida;
   const codigo = entry.settings.primario;
   const producto = productoPorCodigo(codigo);
-  const cant = cantidades || carillasPorPrimario();
-  const tramo = producto ? tramoPara(producto, cant[codigo] || carillas) : { precio: 0, desde: null };
+  const m = (medidas || medidasPorPrimario())[codigo] || { carillas, simple: faz === 'simple' ? hojasPapel : 0, doble: faz === 'doble' ? hojasPapel : 0 };
+  const porHoja = productoPorHoja(producto);
+  // modo hoja: unidad = hoja de papel y tramo según las hojas de su faz; modo carilla: como siempre.
+  const unidades = porHoja ? hojasPapel : carillas;
+  const tramo = !producto ? { precio: 0, desde: null }
+    : porHoja ? tramoParaFaz(producto, m[faz], faz)
+    : tramoPara(producto, m.carillas);
   const precioPrimario = tramo.precio;
-  const subtotalPrimario = carillas * precioPrimario;
+  const subtotalPrimario = unidades * precioPrimario;
   const precioSecundario = precioPorCodigo(entry.settings.acabado);
   const subtotalSecundario = copias * precioSecundario;
   return {
     ...medida,
-    precioUnitario: precioPrimario, escalaDesde: tramo.desde,
+    precioUnitario: precioPrimario, escalaDesde: tramo.desde, porHoja,
     subtotalPrimario, subtotalSecundario,
     total: subtotalPrimario + subtotalSecundario,
   };
@@ -210,7 +267,7 @@ function calcularArchivo(entry, cantidades) {
 
 function calcularTotalPedido() {
   let total = 0;
-  const cantidades = carillasPorPrimario();
+  const cantidades = medidasPorPrimario();
   files.forEach(entry => { total += calcularArchivo(entry, cantidades).total; });
   return total;
 }
@@ -219,7 +276,7 @@ function calcularTotalPedido() {
 // hay que refrescar el importe de todas las tarjetas. Sin escalas no hace falta (cada archivo es independiente).
 function refrescarImportes(salvoId) {
   if (!hayEscalas()) return;
-  const cantidades = carillasPorPrimario();
+  const cantidades = medidasPorPrimario();
   files.forEach((entry, id) => {
     if (id === salvoId) return;
     const amt = document.querySelector('#dim-' + id + ' .result .amt');
@@ -501,7 +558,7 @@ function renderFileList() {
   const list = document.getElementById('fileList');
   list.innerHTML = '';
   let i = 0;
-  const cantidades = carillasPorPrimario();
+  const cantidades = medidasPorPrimario();
   files.forEach((entry, id) => {
     i++;
     const calc = calcularArchivo(entry, cantidades);
@@ -563,9 +620,9 @@ function renderFileList() {
       </div>
       <div class="dim-line" id="dim-${id}">
         <span class="tickmark">⊢</span>
-        <span>${calc.paginasPorCarilla > 1 ? `${calc.paginas} pág. ÷ ${calc.paginasPorCarilla} = ${calc.hojasFisicas} hojas × ${calc.copias} = ${calc.carillas} carillas` : `${calc.paginas} pág. × ${calc.copias} = ${calc.carillas} carillas`}</span>
+        <span>${detalleMedida(calc)}</span>
         <span class="tickmark">⊣</span>
-        <span class="result">${labelProductoActual(entry)} · ${labelFaz(entry.settings.faz)} · ${labelAcabado(entry.settings.acabado)} <span class="amt">${money(calc.total)}</span></span>
+        <span class="result">${labelProductoActual(entry)} · ${labelFaz(calc.faz)} · ${labelAcabado(entry.settings.acabado)} <span class="amt">${money(calc.total)}</span></span>
       </div>
     `;
     list.appendChild(card);
@@ -636,11 +693,9 @@ function updateDim(id) {
   const calc = calcularArchivo(entry);
   const el = document.getElementById('dim-' + id);
   if (el) {
-    const detalle = calc.paginasPorCarilla > 1
-      ? `${calc.paginas} pág. ÷ ${calc.paginasPorCarilla} = ${calc.hojasFisicas} hojas × ${calc.copias} = ${calc.carillas} carillas`
-      : `${calc.paginas} pág. × ${calc.copias} = ${calc.carillas} carillas`;
+    const detalle = detalleMedida(calc);
     el.querySelector('span:nth-child(2)').textContent = detalle;
-    el.querySelector('.result').innerHTML = `${labelProductoActual(entry)} · ${labelFaz(entry.settings.faz)} · ${labelAcabado(entry.settings.acabado)} <span class="amt">${money(calc.total)}</span>`;
+    el.querySelector('.result').innerHTML = `${labelProductoActual(entry)} · ${labelFaz(calc.faz)} · ${labelAcabado(entry.settings.acabado)} <span class="amt">${money(calc.total)}</span>`;
   }
   refrescarImportes(id);
   const grupoAcabado = document.querySelector(`.segmented[data-id="${id}"][data-field="acabado"]`);
@@ -840,7 +895,7 @@ async function renderResumenFinal() {
   const body = document.getElementById('finalBody');
   body.innerHTML = '';
   let carillasTotal = 0;
-  const cantidades = carillasPorPrimario();
+  const cantidades = medidasPorPrimario();
   files.forEach(entry => {
     const calc = calcularArchivo(entry, cantidades);
     carillasTotal += calc.carillas;
@@ -849,7 +904,7 @@ async function renderResumenFinal() {
     row.innerHTML = `
       <div>
         <div class="name" title="${entry.file.name}">${truncarNombre(entry.file.name, 20)}</div>
-        <div class="spec">${labelProductoActual(entry)} · ${calc.carillas} carillas · ${labelFaz(entry.settings.faz)} · ${labelAcabado(entry.settings.acabado)}</div>
+        <div class="spec">${labelProductoActual(entry)} · ${calc.carillas} carillas${calc.faz === 'doble' ? ` (${calc.hojasPapel} hojas)` : ''} · ${labelFaz(calc.faz)} · ${labelAcabado(entry.settings.acabado)}</div>
       </div>
       <div class="val">${money(calc.total)}</div>`;
     body.appendChild(row);
